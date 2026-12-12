@@ -2,13 +2,14 @@
  * Copyright (C) 2026 Leo Kuroshita (@kurogedelic), Hügelton Instruments */
 /* Felucca UI: the panel (Y_GRAPH .. Y_GRAPH + H_GRAPH) between the cards and the footer: a SURF area
  * (rounded, on BG) holding the page graphs (ADSR, LFO, steps, piano roll, drum grid, scale, FX, SLICER,
- * MOD, lists: presets, user presets, patterns, project slots, song), the HOME oscilloscope, the
+ * MOD, lists: presets, user presets, patterns, project slots, song), the HOME audio-reactive artwork, the
  * instrument diagrams; the MIXER page draws four SURF columns instead. Each graph is redrawn only when
  * graph_signature() changes. The look:
  * curves THEME (2 px), guides and empty marks RAISE, captions MID / DIM, the active thing ACCENT,
  * bars rounded; a list's selected row is a THEME bar with INK text. */
 #define PANEL_X0 10                                  /* the graphs' inner area: x 10..230 */
 #define PANEL_W 220
+#include "boykisser_frames.h"
 #define GOY 11                                       /* graphs drawn on a 100 px scale sit at y 11..111 */
 /* the height ADSR and LFO are drawn on: 100 px, or (MENU > LARGE's strip: draw_graph) the strip's ~ 56 */
 static int32_t graph_ht = 100;
@@ -846,8 +847,7 @@ static void graph_fm6(const track_t *t, uint16_t c, uint32_t sel)
         cv_text_in(x[k] - 10, y[k] + CAP_IN(S, FM_BH), 21, &AF_S, n, fill_c || k == sel ? T_INK : on ? f : T_DIM, fill);
     }
     FM6_CHART_HOOK(FMH_LABEL, 0, 0);
-    cv_text(10, 4 - GOY, &AF_S, b, hot == P_E0 || hot == P_E7 ? T_ACCENT : T_MID);
-    if (sel < 6u) {                                  /* the operator picked: "OP3 x1.50" */
+    cv_text(10, 4 - GOY, &AF_S, b, hot == P_E0 || hot == P_E7 ? T_ACCENT : T_MID);    if (sel < 6u) {                                  /* the operator picked: "OP3 x1.50" */
         char fq[16] = {'O', 'P', (char)('1' + sel), ' ', 0};
         fop_freq(pt + (5u - sel) * FP_OP, fq + 4);
         cv_text_r(228, 4 - GOY, &AF_S, fq, T_TEXT, T_SURF);
@@ -1188,8 +1188,10 @@ static uint32_t graph_signature(void)
     const track_t *t = TSEL;
     uint32_t h = 2166136261u, i;
     if (ui.home)
-        return h ^ (ui.frame / 2u);                  /* scope: redraw every other frame */
+        return h ^ (ui.frame / 2u);                  /* animated HOME artwork: redraw every other frame */
     h ^= (uint32_t)pg->graph * 131u + TSEL->eng_req + song.sel * 7777u + ui.page * 1291u;
+    if (strip_kind() == SK_SCOPE)
+        return h ^ (ui.frame / 2u);                  /* MENU > LARGE: animated artwork strip */
     if (strip_kind() == SK_TITLE)                    /* MENU > LARGE: the page's title (its engine, its number) */
         return h ^ 0x5A17u;
     if (pg->graph == GR_NONE || pg->graph == GR_ARP) h ^= ui.frame / 2u;
@@ -1694,8 +1696,7 @@ static void draw_tracks(void)
         draw_gaps(graph_y(), graph_h());             /* the whole panel cleared first flashed on every sound load and
                                                       * track change); LINE: divided as the cards above */
         for (c = 0; c < NTRK; c++)
-            ts.meter[c] = 0;
-    }
+            ts.meter[c] = 0;    }
     for (c = 0; c < NTRK; c++) {
         track_t *t = &trk[c];
         uint32_t sel = c == song.sel, lvl = trk_level(c), mute = t->p[P_MUTE] != 0, lit = (uint32_t)midi_lit(c);
@@ -1913,31 +1914,58 @@ static void draw_home_tracks(void)
     for (c = 0; c < NTRK; c++)
         home_track_row(c);
 }
-/* oscilloscope of the output, triggered on a rising zero crossing: a RAISE centre line, the trace 2 px (in silence
- * a flat line on it; MENU > SCREEN OFF keeps it from staying on the panel for hours) */
+/* HOME: the supplied animated cat replaces the oscilloscope. Its frame rate follows the
+ * measured output level: silence holds the first frame, quiet audio moves slowly, and
+ * louder audio advances more quickly. Pixels use palette-relative ramps so the artwork
+ * remains legible with the light PAPER theme and with other palettes. */
+static uint32_t graph_audio_peak(void)
+{
+    uint32_t w = scope_w, i, peak = 0;
+    for (i = 0; i < 256u; i++) {
+        int32_t v = scope_buf[(w - 1u - i) & (SCOPE_N - 1u)];
+        uint32_t a = (uint32_t)(v < 0 ? -v : v);
+        if (a > peak) peak = a;
+    }
+    return peak;
+}
+
 static void graph_scope(uint16_t c)
 {
-    static int16_t snap[SCOPE_N] __attribute__((section(".pool")));
-    uint32_t w = scope_w, i, trig = 0;
-    int32_t cy = (int32_t)cv_h / 2, py = cy, x, peak = 1500, a = cv_h == H_GRAPH ? 46 : cy - 6;   /* (LARGE: the strip) */
-    for (i = 0; i < SCOPE_N; i++) {
-        snap[i] = scope_buf[(w + i) & (SCOPE_N - 1u)];
-        if (snap[i] > peak)
-            peak = snap[i];
-        else if (-snap[i] > peak)
-            peak = -snap[i];
+    uint16_t dark[8], red[8], ink;
+    uint32_t level = graph_audio_peak(), i, x, y, p = 0;
+    uint32_t divisor, frame, draw_w, draw_h, left;
+    uint32_t surf_luma = ux_luma(T_SURF), text_luma = ux_luma(T_TEXT), bg_luma = ux_luma(T_BG);
+    (void)c;
+    /* Ignore the noise floor so an idle device does not animate. */
+    if (level < 220u) {
+        frame = 0;
+    } else {
+        if (level > 32767u) level = 32767u;
+        divisor = 8u - level * 7u / 32767u;  /* 8 frames per UI tick when quiet; 1 when loud */
+        if (!divisor) divisor = 1u;
+        frame = (ui.frame / divisor) % BOYKISSER_N;
     }
-    for (i = 1; i < SCOPE_N - 240u; i++)
-        if (snap[i - 1] < 0 && snap[i] >= 0) {
-            trig = i;
-            break;
+    ink = (text_luma > surf_luma ? text_luma - surf_luma : surf_luma - text_luma) >=
+          (bg_luma > surf_luma ? bg_luma - surf_luma : surf_luma - bg_luma) ? T_TEXT : T_BG;
+    for (i = 0; i < 8u; i++) {
+        dark[i] = i ? ux_mix(T_SURF, ink, (int32_t)(i * 100u / 7u)) : T_SURF;
+        red[i] = ux_mix(T_SURF, T_REC, (int32_t)((i + 1u) * 100u / 8u));
+    }
+    /* Preserve the GIF's aspect ratio in MENU > LARGE's shorter scope strip too. */
+    draw_h = cv_h < BOYKISSER_H ? cv_h : BOYKISSER_H;
+    draw_w = BOYKISSER_W * draw_h / BOYKISSER_H;
+    left = (240u - draw_w) / 2u;
+    cv_oy = 0;
+    for (y = 0; y < draw_h; y++) {
+        uint32_t sy = y * BOYKISSER_H / draw_h;
+        for (x = 0; x < draw_w; x++) {
+            uint32_t sx = x * BOYKISSER_W / draw_w;
+            p = sy * BOYKISSER_W + sx;
+            uint8_t byte = boykisser_frames[frame][p >> 1];
+            uint8_t k = (p & 1u) ? (byte & 15u) : (byte >> 4);
+            uint16_t color = k == 0u ? T_SURF : k < 8u ? dark[k] : red[k - 8u];
+            cv_pset((int32_t)(left + x), (int32_t)y, color);
         }
-    cv_rect(PANEL_X0, cy, PANEL_W, 1, T_RAISE);
-    for (x = 0; x < PANEL_W; x++) {
-        int32_t y = cy - snap[trig + (uint32_t)x] * a / peak;    /* auto-scaled */
-        if (x)
-            cv_line_t(PANEL_X0 - 1 + x, py, PANEL_X0 + x, y, c, 2);
-        py = y;
     }
 }
 
